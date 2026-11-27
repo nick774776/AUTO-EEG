@@ -10,6 +10,9 @@ validation, epoch-based artefact rejection, Welch power spectral density
 (PSD) estimation, biomarker extraction, weighted scoring, historical
 comparison, and idempotent Google Sheets upserts.
 
+![Workflow overview](Screenshot%202026-11-27%20232219.png)
+
+
 > **Important:** This project produces a wellness/research-oriented
 > indicator from resting EEG. It is **not a medical diagnostic tool**,
 > does not diagnose or rule out any condition, and should not be used to
