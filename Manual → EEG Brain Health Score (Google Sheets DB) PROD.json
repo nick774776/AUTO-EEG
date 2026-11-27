@@ -1,0 +1,340 @@
+{
+  "name": "Manual → EEG Brain Health Score (Google Sheets DB) PROD",
+  "nodes": [
+    {
+      "parameters": {
+        "content": "## EEG → Brain Health Score + Longitudinal Tracking (Google Sheets DB)\n**Run:** click *Execute workflow*. Dummy data = 3 synthetic weekly Muse-style sessions (no webhook / no front end needed).\n**Flow:** validate → epoch + artefact rejection → Welch PSD → TBR, Peak Alpha Freq, High-Beta, rel. alpha, FAA → weighted 0-100 score → read history from Sheet → baseline / delta / trend → upsert rows into Sheet.\n**Idempotent:** rows are matched on `session_id`, so re-running updates rather than duplicates.\n**To use real data:** replace *Generate demo sessions* with a node that outputs `{ body: { subject_id, session_id, timestamp, device, sampling_rate, data: {AF7:[..],...} | csv } }` (e.g. Read Binary File → Extract From File, or a Drive/Sheets/HTTP source).",
+        "height": 300,
+        "width": 700
+      },
+      "name": "Note - Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -704,
+        -160
+      ],
+      "id": "7b205b2b-6e4d-4624-968b-5ba50becc766"
+    },
+    {
+      "parameters": {
+        "content": "### Google Sheet setup (one-time)\n1. Create a spreadsheet, rename the first tab to **sessions**.\n2. Paste this header row in row 1 (A1 →):\n`subject_id, session_id, timestamp, device, condition, brain_health_score, score_label, confidence, signal_quality_pct, theta_beta_ratio, peak_alpha_hz, high_beta_rel, alpha_rel, faa, session_number, baseline_score, delta_vs_baseline, delta_vs_previous, z_vs_prior, trend, slope_pts_per_week, flags, summary, recorded_at`\n3. In both Google Sheets nodes: pick your Google credential and set the Spreadsheet (ID/URL).\n4. Run. 3 rows appear; run again and they are updated, not duplicated.",
+        "height": 260,
+        "width": 700
+      },
+      "name": "Note - Google Sheet setup",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -704,
+        560
+      ],
+      "id": "32e38f0c-9859-4e82-8ccd-0fce1319bbd9"
+    },
+    {
+      "parameters": {},
+      "name": "Manual - Run demo",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        -656,
+        336
+      ],
+      "id": "079a1f6d-6e9c-4614-a0a5-b125989b4486"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generates 3 synthetic weekly sessions (4-ch Muse-Athena-like frontal/temporal montage) so the workflow runs out-of-the-box.\nfunction mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;let t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}\nfunction gauss(r){let u=0,v=0;while(!u)u=r();while(!v)v=r();return Math.sqrt(-2*Math.log(u))*Math.cos(2*Math.PI*v);}\nconst fs = 256, dur = 30, n = fs * dur;\nconst chNames = ['TP9','AF7','AF8','TP10'];\nconst base = new Date('2026-11-01T09:00:00Z').getTime();\n// amplitudes in microvolts; session 1 = elevated theta / high-beta, session 3 = improved profile\nconst profiles = [\n  { id:'S1', day:0,  theta:11.0, alpha:6.0, beta:3.2, hb:3.0, paf:9.3,  emg:1.0 },\n  { id:'S2', day:7,  theta:9.0, alpha:7.0, beta:3.5, hb:2.4, paf:9.8,  emg:0.9 },\n  { id:'S3', day:14, theta:7.5, alpha:8.0, beta:3.8, hb:1.7, paf:10.4, emg:0.8 }\n];\nconst out = [];\nprofiles.forEach((p, si) => {\n  const r = mulberry32(1234 + si * 77);\n  const data = {};\n  chNames.forEach((name, ci) => {\n    const ph = [0,1,2,3,4].map(() => r() * 2 * Math.PI);\n    const gain = (name.startsWith('AF') ? 1.0 : 0.85) * (1 + 0.05 * ci);\n    const x = new Array(n);\n    let ar = 0;\n    for (let i = 0; i < n; i++) {\n      const t = i / fs;\n      const mod = 1 + 0.25 * Math.sin(2 * Math.PI * 0.15 * t + ph[4]);\n      ar = 0.5 * ar + gauss(r);\n      let v = p.theta * mod * Math.sin(2*Math.PI*6*t + ph[0])\n            + p.alpha * mod * Math.sin(2*Math.PI*p.paf*t + ph[1])\n            + p.beta  * Math.sin(2*Math.PI*17*t + ph[2])\n            + p.hb    * Math.sin(2*Math.PI*25*t + ph[3])\n            + 3.0 * ar + p.emg * gauss(r);\n      // occasional blink artefacts on frontal channels (should be rejected by epoch QC)\n      if (name.startsWith('AF') && ((i / fs) % 14) > 13.7 && ((i / fs) % 14) < 13.9) v += 320;\n      x[i] = Math.round(v * gain * 1000) / 1000;\n    }\n    data[name] = x;\n  });\n  out.push({ json: { body: {\n    subject_id: 'demo-subject-01',\n    session_id: p.id,\n    timestamp: new Date(base + p.day * 86400000).toISOString(),\n    device: 'muse_athena',\n    sampling_rate: fs,\n    units: 'uV',\n    condition: 'eyes_closed_rest',\n    data\n  }}});\n});\nreturn out;\n"
+      },
+      "name": "Generate demo sessions (synthetic EEG)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -416,
+        336
+      ],
+      "id": "1edc3820-3168-4405-a286-f113e7909a37"
+    },
+    {
+      "parameters": {
+        "jsCode": "// Accepts JSON {data:{ch:[...]}} / {data:[[...]], channel_names} / {csv:\"...\"} from Webhook or Demo generator.\nconst DEVICES = {\n  muse_athena:     { fs: 256, ch: ['TP9','AF7','AF8','TP10'] },\n  neurosity_crown: { fs: 256, ch: ['CP3','C3','F5','PO3','PO4','F6','C4','CP4'] }\n};\nconst NON_EEG = /time|stamp|index|counter|marker|package|accel|gyro|ppg|heart|battery|aux|trigger|sample/i;\nconst clean = (s, d) => (String(s == null ? d : s).replace(/[^\\w.\\-]/g, '').slice(0, 64)) || d; // sanitise ids (injection-safe)\n\nfunction parseCsv(text, b) {\n  const lines = String(text).split(/\\r?\\n/).filter(l => l.trim() && !/^[#%]/.test(l.trim()));\n  if (lines.length < 2) throw new Error('csv has too few rows');\n  const delim = [',', '\\t', ';', ' '].map(d => [d, lines[0].split(d).length]).sort((a, c) => c[1] - a[1])[0][0];\n  const rows = lines.map(l => l.trim().split(delim));\n  const hasHeader = rows[0].some(c => isNaN(Number(c)));\n  let names, cols;\n  const nCols = rows[0].length;\n  if (hasHeader) {\n    const header = rows.shift().map(h => h.trim().replace(/[\"']/g, ''));\n    let idx;\n    if (Array.isArray(b.channel_names) && b.channel_names.length) {\n      idx = b.channel_names.map(n => header.findIndex(h => h.toLowerCase() === String(n).toLowerCase())).filter(i => i >= 0);\n    } else {\n      idx = header.map((h, i) => (!NON_EEG.test(h) ? i : -1)).filter(i => i >= 0);\n    }\n    names = idx.map(i => header[i]); cols = idx;\n  } else {\n    cols = Array.isArray(b.channel_indices) && b.channel_indices.length ? b.channel_indices : [...Array(nCols).keys()];\n    const dev = DEVICES[b.device];\n    names = Array.isArray(b.channel_names) && b.channel_names.length === cols.length ? b.channel_names\n          : (dev && dev.ch.length === cols.length ? dev.ch : cols.map((_, i) => 'ch' + (i + 1)));\n  }\n  return { names, channels: cols.map(c => rows.map(r => Number(r[c]))) };\n}\n\nconst out = [];\nfor (const it of $input.all()) {\n  const b = it.json.body || it.json || {};\n  const errors = [];\n  const rec = { subject_id: clean(b.subject_id, 'anonymous'), session_id: null, timestamp: null, device: b.device || 'unknown', fs: null, condition: clean(b.condition, 'unspecified'), channel_names: [], channels: [] };\n  try {\n    const dev = DEVICES[b.device] || null;\n    rec.fs = Number(b.sampling_rate || (dev && dev.fs) || 256);\n    let ts = b.timestamp ? new Date(b.timestamp) : new Date();\n    if (isNaN(ts.getTime())) ts = new Date();\n    rec.timestamp = ts.toISOString();\n    rec.session_id = clean(b.session_id, 's_' + ts.getTime());\n\n    let names = [], chans = [];\n    if (typeof b.csv === 'string') {\n      const p = parseCsv(b.csv, b); names = p.names; chans = p.channels;\n    } else if (Array.isArray(b.data)) {\n      chans = b.data;\n      names = Array.isArray(b.channel_names) && b.channel_names.length === chans.length ? b.channel_names\n            : (dev && dev.ch.length === chans.length ? dev.ch : chans.map((_, i) => 'ch' + (i + 1)));\n    } else if (b.data && typeof b.data === 'object') {\n      names = Object.keys(b.data); chans = names.map(k => b.data[k]);\n    } else errors.push('No EEG payload: send \"data\" (object or array of channel arrays) or \"csv\".');\n\n    const scale = { v: 1e6, mv: 1e3, uv: 1 }[String(b.units || 'uV').toLowerCase()] || 1;\n    chans = chans.map(c => {\n      let last = 0, bad = 0;\n      const arr = Array.from(c, v => { v = Number(v); if (!Number.isFinite(v)) { bad++; return last; } last = v; return v * scale; });\n      if (bad > 0.05 * arr.length) errors.push('Channel has >5% non-numeric samples');\n      return arr;\n    });\n    rec.channel_names = names.map(n => String(n).toUpperCase().replace(/[^A-Z0-9]/g, ''));\n    rec.channels = chans;\n\n    if (!(rec.fs >= 64 && rec.fs <= 1000)) errors.push('sampling_rate must be between 64 and 1000 Hz');\n    if (!chans.length) errors.push('No EEG channels found');\n    if (chans.length > 16) errors.push('More than 16 channels supplied (supported: 4- and 8-channel recordings)');\n    const len = chans.length ? Math.min(...chans.map(c => c.length)) : 0;\n    if (chans.some(c => c.length !== chans[0].length)) errors.push('Channels have different lengths');\n    if (len < rec.fs * 10) errors.push('Recording too short: need at least 10 s of data');\n  } catch (e) { errors.push('Parse error: ' + e.message); }\n  out.push({ json: { valid: errors.length === 0, errors, ...rec } });\n}\nreturn out;\n"
+      },
+      "name": "Normalise and validate input",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        -176,
+        336
+      ],
+      "id": "6019a4ac-e3a7-4a64-8fe2-094abc7cd065"
+    },
+    {
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.valid }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ],
+          "combinator": "and"
+        },
+        "options": {}
+      },
+      "name": "Input valid?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        64,
+        336
+      ],
+      "id": "b4b7df68-e3e1-4242-8186-64ec348ac90c"
+    },
+    {
+      "parameters": {
+        "errorMessage": "={{ 'Invalid EEG input: ' + $json.errors.join('; ') }}"
+      },
+      "name": "Stop - invalid input",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        304,
+        480
+      ],
+      "id": "3e53100b-d0a8-4da9-b067-d836831b07ed"
+    },
+    {
+      "parameters": {
+        "jsCode": "// EEG quantification: epoching + artefact rejection -> Welch PSD -> metrics -> interpretable 0-100 Brain Health Score\nconst BANDS = { delta:[1,4], theta:[4,8], alpha:[8,13], beta:[13,30], highBeta:[20,30], gamma:[30,45], total:[1,45] };\nconst THR = { p2p: 200, flat: 0.05 };           // µV peak-to-peak and flat-line limits per 2 s epoch\nconst WEIGHTS = { tbr: 0.30, paf: 0.25, highBeta: 0.20, alpha: 0.15, faa: 0.10 };\nconst clamp = (x, lo = 0, hi = 100) => Math.max(lo, Math.min(hi, x));\nconst r = (x, d = 3) => (x == null || !Number.isFinite(x)) ? null : Math.round(x * 10 ** d) / 10 ** d;\n\nfunction fft(re, im) {\n  const n = re.length;\n  for (let i = 1, j = 0; i < n; i++) { let bit = n >> 1; for (; j & bit; bit >>= 1) j ^= bit; j ^= bit; if (i < j) { [re[i], re[j]] = [re[j], re[i]]; [im[i], im[j]] = [im[j], im[i]]; } }\n  for (let len = 2; len <= n; len <<= 1) {\n    const ang = -2 * Math.PI / len, wr = Math.cos(ang), wi = Math.sin(ang), h = len >> 1;\n    for (let i = 0; i < n; i += len) {\n      let cr = 1, ci = 0;\n      for (let k = 0; k < h; k++) {\n        const a = i + k, b = a + h;\n        const vr = re[b] * cr - im[b] * ci, vi = re[b] * ci + im[b] * cr;\n        re[b] = re[a] - vr; im[b] = im[a] - vi; re[a] += vr; im[a] += vi;\n        const t = cr * wr - ci * wi; ci = cr * wi + ci * wr; cr = t;\n      }\n    }\n  }\n}\n\nfunction welch(x, fs) {\n  const w = Math.round(fs * 2), step = Math.round(w / 2);\n  let nfft = 1; while (nfft < w) nfft <<= 1;\n  const win = new Float64Array(w); let wss = 0;\n  for (let i = 0; i < w; i++) { win[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / (w - 1)); wss += win[i] * win[i]; }\n  const nb = nfft / 2 + 1, psd = new Float64Array(nb);\n  let used = 0, total = 0;\n  for (let s = 0; s + w <= x.length; s += step) {\n    total++;\n    let mean = 0, mn = Infinity, mx = -Infinity;\n    for (let i = 0; i < w; i++) { const v = x[s + i]; mean += v; if (v < mn) mn = v; if (v > mx) mx = v; }\n    mean /= w;\n    // linear detrend + std\n    let sxy = 0, sxx = 0; const xm = (w - 1) / 2;\n    for (let i = 0; i < w; i++) { sxy += (i - xm) * (x[s + i] - mean); sxx += (i - xm) ** 2; }\n    const slope = sxy / sxx;\n    let ss = 0;\n    for (let i = 0; i < w; i++) { const d = x[s + i] - mean - slope * (i - xm); ss += d * d; }\n    const std = Math.sqrt(ss / w);\n    if ((mx - mn) > THR.p2p || std < THR.flat) continue;      // artefact epoch\n    const re = new Float64Array(nfft), im = new Float64Array(nfft);\n    for (let i = 0; i < w; i++) re[i] = (x[s + i] - mean - slope * (i - xm)) * win[i];\n    fft(re, im);\n    for (let k = 0; k < nb; k++) {\n      let p = (re[k] * re[k] + im[k] * im[k]) / (fs * wss);\n      if (k > 0 && k < nb - 1) p *= 2;\n      psd[k] += p;\n    }\n    used++;\n  }\n  if (used) for (let k = 0; k < nb; k++) psd[k] /= used;\n  return { psd, df: fs / nfft, used, total };\n}\n\nconst bandPower = (psd, df, lo, hi) => { let s = 0; for (let k = 0; k < psd.length; k++) { const f = k * df; if (f >= lo && f < hi) s += psd[k] * df; } return s; };\nfunction allBands(psd, df) {\n  const o = {}; for (const [n, [lo, hi]] of Object.entries(BANDS)) o[n] = bandPower(psd, df, lo, hi);\n  return o;\n}\nfunction paf(psd, df) {\n  let kmax = -1, pmax = -1, sum = 0, cnt = 0, cogN = 0, cogD = 0;\n  for (let k = 0; k < psd.length; k++) {\n    const f = k * df;\n    if (f >= 7 && f <= 13) { sum += psd[k]; cnt++; }\n    if (f >= 8 && f < 13) { cogN += f * psd[k]; cogD += psd[k]; }\n    if (f >= 7.5 && f <= 13 && psd[k] > pmax) { pmax = psd[k]; kmax = k; }\n  }\n  const cog = cogD > 0 ? cogN / cogD : null;\n  if (kmax < 1 || kmax >= psd.length - 1) return { value: cog, method: 'cog', cog };\n  const a = psd[kmax - 1], b = psd[kmax], c = psd[kmax + 1];\n  const den = a - 2 * b + c;\n  const peak = (kmax + (den !== 0 ? 0.5 * (a - c) / den : 0)) * df;\n  const prominence = pmax / (sum / cnt);\n  return prominence >= 1.15 ? { value: peak, method: 'peak', cog, prominence } : { value: cog, method: 'cog', cog, prominence };\n}\n\nfunction frontalIdx(names) {\n  const idx = names.map((n, i) => (/^(FP|AF|F)\\d+$|^FZ$/.test(n) ? i : -1)).filter(i => i >= 0);\n  return idx.length ? { idx, fallback: false } : { idx: names.map((_, i) => i), fallback: true };\n}\nfunction asymmetryPair(names, idx) {\n  for (const pre of ['AF', 'F', 'FP']) {\n    for (const i of idx) {\n      const m = names[i].match(/^([A-Z]+)(\\d+)$/);\n      if (!m || m[1] !== pre || Number(m[2]) % 2 === 0) continue;\n      const j = idx.find(k => names[k] === pre + (Number(m[2]) + 1));\n      if (j !== undefined) return { left: i, right: j };\n    }\n  }\n  return null;\n}\nconst label = s => s >= 75 ? 'Optimal' : s >= 55 ? 'Typical' : s >= 35 ? 'Below typical' : 'Needs attention';\n\nconst out = [];\nfor (const it of $input.all()) {\n  const d = it.json;\n  try {\n    const { idx, fallback } = frontalIdx(d.channel_names);\n    const chRes = idx.map(i => ({ i, name: d.channel_names[i], ...welch(d.channels[i], d.fs) }));\n    const good = chRes.filter(c => c.used > 0);\n    if (!good.length) throw new Error('All epochs rejected as artefact - check electrode contact / units');\n\n    // regional PSD = mean across usable frontal channels\n    const nb = good[0].psd.length, df = good[0].df, reg = new Float64Array(nb);\n    good.forEach(c => { for (let k = 0; k < nb; k++) reg[k] += c.psd[k] / good.length; });\n    const bp = allBands(reg, df), rel = {};\n    for (const n of Object.keys(BANDS)) rel[n] = bp[n] / bp.total;\n    const tbr = bp.theta / bp.beta;\n    const pf = paf(reg, df);\n\n    // frontal alpha asymmetry ln(R) - ln(L)\n    let faa = null, faaPair = null;\n    const pair = asymmetryPair(d.channel_names, idx);\n    if (pair) {\n      const L = good.find(c => c.i === pair.left), R = good.find(c => c.i === pair.right);\n      if (L && R) { faa = Math.log(bandPower(R.psd, R.df, 8, 13)) - Math.log(bandPower(L.psd, L.df, 8, 13)); faaPair = d.channel_names[pair.left] + '/' + d.channel_names[pair.right]; }\n    }\n\n    // signal quality\n    const quality = good.reduce((s, c) => s + c.used / c.total, 0) / chRes.length;\n    const flags = [];\n    if (fallback) flags.push('no_frontal_channels_found_used_all_channels');\n    if (quality < 0.5) flags.push('low_signal_quality');\n    if (rel.gamma > 0.35) flags.push('possible_muscle_artefact');\n    if (good.length < chRes.length) flags.push('some_channels_fully_rejected');\n    const confidence = quality >= 0.8 ? 'high' : quality >= 0.5 ? 'medium' : 'low';\n\n    // sub-scores 0-100 (higher = healthier / more typical profile)\n    const comp = {\n      tbr:      { value: tbr,          score: clamp(100 * (4.5 - tbr) / 3.0) },           // 100 @<=1.5, 0 @>=4.5\n      paf:      { value: pf.value,     score: clamp(100 * (pf.value - 8) / 2.5) },        // 100 @>=10.5 Hz, 0 @<=8 Hz\n      highBeta: { value: rel.highBeta, score: clamp(100 * (0.22 - rel.highBeta) / 0.16) },// 100 @<=6%, 0 @>=22%\n      alpha:    { value: rel.alpha,    score: clamp(100 * (rel.alpha - 0.08) / 0.22) },   // 100 @>=30%, 0 @<=8%\n      faa:      faa == null ? null : { value: faa, score: clamp(100 * (0.8 - Math.abs(faa)) / 0.65) } // 100 @|FAA|<=0.15\n    };\n    let wsum = 0, ssum = 0;\n    for (const [k, c] of Object.entries(comp)) if (c) { wsum += WEIGHTS[k]; ssum += WEIGHTS[k] * c.score; }\n    const score = ssum / wsum;\n    const components = {};\n    for (const [k, c] of Object.entries(comp)) if (c) components[k] = { value: r(c.value, 3), sub_score: r(c.score, 1), weight: r(WEIGHTS[k] / wsum, 3) };\n\n    const perChannel = chRes.map(c => {\n      if (!c.used) return { channel: c.name, clean_epochs: `0/${c.total}` };\n      const b = allBands(c.psd, c.df);\n      return { channel: c.name, clean_epochs: `${c.used}/${c.total}`, theta_beta_ratio: r(b.theta / b.beta), peak_alpha_hz: r(paf(c.psd, c.df).value, 2), rel_high_beta: r(b.highBeta / b.total) };\n    });\n\n    out.push({ json: {\n      status: 'ok',\n      subject_id: d.subject_id, session_id: d.session_id, timestamp: d.timestamp,\n      device: d.device, condition: d.condition, sampling_rate_hz: d.fs,\n      duration_s: r(d.channels[0].length / d.fs, 1),\n      channels_used: good.map(c => c.name),\n      brain_health_score: r(score, 1),\n      score_label: label(score),\n      confidence, signal_quality_pct: r(quality * 100, 1), flags,\n      metrics: {\n        theta_beta_ratio: r(tbr, 3),\n        peak_alpha_frequency_hz: r(pf.value, 2), paf_method: pf.method,\n        high_beta_relative_power: r(rel.highBeta, 4),\n        relative_power: { delta: r(rel.delta, 4), theta: r(rel.theta, 4), alpha: r(rel.alpha, 4), beta: r(rel.beta, 4), gamma: r(rel.gamma, 4) },\n        absolute_power_uV2: { delta: r(bp.delta, 3), theta: r(bp.theta, 3), alpha: r(bp.alpha, 3), beta: r(bp.beta, 3), high_beta: r(bp.highBeta, 3), gamma: r(bp.gamma, 3) },\n        frontal_alpha_asymmetry: r(faa, 3), faa_pair: faaPair\n      },\n      score_components: components,\n      per_channel: perChannel,\n      scoring_model: 'v1.0 weighted composite: TBR 30%, PAF 25%, high-beta 20%, relative alpha 15%, FAA 10%',\n      disclaimer: 'Wellness/research indicator from resting frontal EEG. Not a medical diagnosis.'\n    }});\n  } catch (e) {\n    out.push({ json: { status: 'error', subject_id: d.subject_id, session_id: d.session_id, error: e.message } });\n  }\n}\nreturn out;\n"
+      },
+      "name": "Quantify EEG and compute brain health score",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        304,
+        256
+      ],
+      "id": "653ec22e-468d-48d7-a2a7-fa29d80a356b"
+    },
+    {
+      "parameters": {
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_SPREADSHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "sessions"
+        },
+        "options": {}
+      },
+      "name": "Sheets - Read session history",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        544,
+        256
+      ],
+      "executeOnce": true,
+      "alwaysOutputData": true,
+      "id": "fe164755-ed13-4205-b92f-dee1fd03c50a",
+      "notes": "Reads all stored sessions once (history DB). Returns an empty item if the sheet has only headers."
+    },
+    {
+      "parameters": {
+        "jsCode": "// Longitudinal tracking using Google Sheets as the database.\n// Input = rows read from the \"sessions\" sheet (history). Current sessions come from the scoring node.\nconst SCORE_NODE = 'Quantify EEG and compute brain health score';\nconst scored = $(SCORE_NODE).all().map(i => i.json);\nconst okSessions = scored.filter(s => s.status === 'ok');\nif (!okSessions.length) throw new Error('No session could be scored: ' + scored.map(s => s.error).join('; '));\n\nconst r = (x, d = 2) => (x == null || !Number.isFinite(x)) ? '' : Math.round(x * 10 ** d) / 10 ** d;\nconst mean = a => a.reduce((s, v) => s + v, 0) / a.length;\nconst sdev = a => { const m = mean(a); return Math.sqrt(a.reduce((s, v) => s + (v - m) ** 2, 0) / (a.length - 1)); };\nconst num = v => (v === '' || v == null ? null : Number(v));\n\n// 1) history from the sheet (ignore empty/placeholder rows)\nconst sheetRows = $input.all().map(i => i.json).filter(x => x && x.session_id && x.subject_id);\nconst histBySubject = {};\nfor (const row of sheetRows) {\n  (histBySubject[String(row.subject_id)] = histBySubject[String(row.subject_id)] || []).push({\n    session_id: String(row.session_id), timestamp: row.timestamp,\n    score: num(row.brain_health_score), tbr: num(row.theta_beta_ratio), paf: num(row.peak_alpha_hz)\n  });\n}\n// 2) merge current sessions (idempotent on session_id, so re-runs don't duplicate)\nfor (const s of okSessions) {\n  const h = (histBySubject[s.subject_id] = histBySubject[s.subject_id] || []);\n  const rec = { session_id: String(s.session_id), timestamp: s.timestamp, score: s.brain_health_score, tbr: s.metrics.theta_beta_ratio, paf: s.metrics.peak_alpha_frequency_hz };\n  const ix = h.findIndex(x => x.session_id === rec.session_id);\n  if (ix >= 0) h[ix] = rec; else h.push(rec);\n}\nfor (const k of Object.keys(histBySubject)) {\n  histBySubject[k] = histBySubject[k].filter(x => x.score != null).sort((a, b) => new Date(a.timestamp) - new Date(b.timestamp));\n}\n\n// 3) per-session longitudinal metrics -> one flat row per session (ready for the sheet)\nconst out = [];\nfor (const s of okSessions) {\n  const h = histBySubject[s.subject_id];\n  const i = h.findIndex(x => x.session_id === String(s.session_id));\n  const n = h.length;\n  const prior = h.slice(0, i);\n  const prev = i > 0 ? h[i - 1] : null;\n  const baseline = mean(h.slice(0, Math.min(3, n)).map(x => x.score));\n  const priorScores = prior.map(x => x.score);\n  const z = priorScores.length >= 3 && sdev(priorScores) > 0 ? (s.brain_health_score - mean(priorScores)) / sdev(priorScores) : null;\n\n  const upto = h.slice(0, i + 1);\n  let slopeWk = null, trend = 'insufficient_data';\n  if (upto.length >= 3) {\n    const t0 = new Date(upto[0].timestamp).getTime();\n    let xs = upto.map(x => (new Date(x.timestamp).getTime() - t0) / (7 * 86400000));\n    if (new Set(xs).size < 2) xs = upto.map((_, k) => k);\n    const ys = upto.map(x => x.score), mx = mean(xs), my = mean(ys);\n    const sxx = xs.reduce((a, x) => a + (x - mx) ** 2, 0);\n    slopeWk = sxx > 0 ? xs.reduce((a, x, k) => a + (x - mx) * (ys[k] - my), 0) / sxx : 0;\n    trend = slopeWk > 1.5 ? 'improving' : slopeWk < -1.5 ? 'declining' : 'stable';\n  }\n  const dPrev = prev ? s.brain_health_score - prev.score : null;\n  const summary = [\n    `Session ${i + 1} of ${n}: score ${s.brain_health_score} (${s.score_label}), confidence ${s.confidence}.`,\n    dPrev != null ? `Change vs previous: ${dPrev >= 0 ? '+' : ''}${r(dPrev, 1)} pts.` : 'First session (baseline).',\n    `Trend: ${trend}${slopeWk != null ? ` (${r(slopeWk, 1)} pts/week)` : ' (need >=3 sessions)'}.`,\n    s.flags.length ? 'Flags: ' + s.flags.join(', ') + '.' : ''\n  ].filter(Boolean).join(' ');\n\n  out.push({ json: {\n    subject_id: s.subject_id, session_id: String(s.session_id), timestamp: s.timestamp,\n    device: s.device, condition: s.condition,\n    brain_health_score: s.brain_health_score, score_label: s.score_label,\n    confidence: s.confidence, signal_quality_pct: s.signal_quality_pct,\n    theta_beta_ratio: s.metrics.theta_beta_ratio, peak_alpha_hz: s.metrics.peak_alpha_frequency_hz,\n    high_beta_rel: s.metrics.high_beta_relative_power, alpha_rel: s.metrics.relative_power.alpha,\n    faa: r(s.metrics.frontal_alpha_asymmetry, 3),\n    session_number: i + 1, baseline_score: r(baseline, 1),\n    delta_vs_baseline: r(s.brain_health_score - baseline, 1), delta_vs_previous: r(dPrev, 1),\n    z_vs_prior: r(z, 2), trend, slope_pts_per_week: r(slopeWk, 2),\n    flags: s.flags.join('|'), summary, recorded_at: new Date().toISOString()\n  }});\n}\nreturn out;\n"
+      },
+      "name": "Longitudinal tracking (baseline and trend)",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        784,
+        256
+      ],
+      "id": "ce958092-e21d-43d9-bfac-872eaa233709"
+    },
+    {
+      "parameters": {
+        "operation": "appendOrUpdate",
+        "documentId": {
+          "__rl": true,
+          "mode": "id",
+          "value": "YOUR_SPREADSHEET_ID"
+        },
+        "sheetName": {
+          "__rl": true,
+          "mode": "name",
+          "value": "sessions"
+        },
+        "columns": {
+          "mappingMode": "autoMapInputData",
+          "value": {},
+          "matchingColumns": [
+            "session_id"
+          ],
+          "schema": [],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        },
+        "options": {}
+      },
+      "name": "Sheets - Upsert session results",
+      "type": "n8n-nodes-base.googleSheets",
+      "typeVersion": 4.5,
+      "position": [
+        1024,
+        256
+      ],
+      "id": "b77a4875-1e9c-4890-aa1a-64a820bb3145",
+      "notes": "Upsert on session_id: re-running never duplicates rows."
+    },
+    {
+      "parameters": {},
+      "name": "Error Trigger",
+      "type": "n8n-nodes-base.errorTrigger",
+      "typeVersion": 1,
+      "position": [
+        304,
+        704
+      ],
+      "id": "aa6c1c97-f174-4e1b-8b56-3918b8014385"
+    },
+    {
+      "parameters": {
+        "jsCode": "const e = $input.first().json;\nreturn [{ json: {\n  alert: 'EEG Brain Health workflow failed',\n  workflow: e.workflow && e.workflow.name,\n  failed_node: e.execution && e.execution.lastNodeExecuted,\n  message: e.execution && e.execution.error && e.execution.error.message,\n  execution_url: e.execution && e.execution.url,\n  time: new Date().toISOString()\n}}];\n"
+      },
+      "name": "Format error alert",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        544,
+        704
+      ],
+      "id": "7db8c3c0-71f5-4e3b-b011-ae2109da1e59"
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Manual - Run demo": {
+      "main": [
+        [
+          {
+            "node": "Generate demo sessions (synthetic EEG)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate demo sessions (synthetic EEG)": {
+      "main": [
+        [
+          {
+            "node": "Normalise and validate input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalise and validate input": {
+      "main": [
+        [
+          {
+            "node": "Input valid?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Input valid?": {
+      "main": [
+        [
+          {
+            "node": "Quantify EEG and compute brain health score",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop - invalid input",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Quantify EEG and compute brain health score": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Read session history",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Sheets - Read session history": {
+      "main": [
+        [
+          {
+            "node": "Longitudinal tracking (baseline and trend)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Longitudinal tracking (baseline and trend)": {
+      "main": [
+        [
+          {
+            "node": "Sheets - Upsert session results",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Error Trigger": {
+      "main": [
+        [
+          {
+            "node": "Format error alert",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate"
+  },
+  "versionId": "7d8266a2-c7f0-45ab-bf90-c52580226aec",
+  "meta": {
+    "instanceId": "549fec4373b5dd2767c68d71bf6793f085921e6959d25e933c953fe35420f39b"
+  },
+  "nodeGroups": [],
+  "id": "4EWeqlEjy5PDWXNa",
+  "tags": []
+}
